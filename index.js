@@ -832,6 +832,69 @@ const statusSnapshot = createStatusSnapshot()
 /** 请求体不合法（太大 / 不是 JSON）：路由层据此回 400 而不是 500。 */
 class BadRequest extends Error {}
 
+/**
+ * 把 Host / Origin 头的原始值解析成 URL。
+ *
+ * 不接受空值，也不接受解析失败的值——两者都不是可信来源。注意 `new URL('http://127.0.0.1:8080')`
+ * 会规范化成 `127.0.0.1`，而这些**确实是**回环，按规范形式判定才是对的。
+ *
+ * @param value - Host 头的原始值。
+ * @returns URL 或 null。
+ */
+function parseAuthority(value) {
+  if (typeof value !== 'string' || value === '') return null
+  try {
+    return new URL(`http://${value}`)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * hostname 是否指向本机回环（localhost / [::1] / 127.0.0.0/8）。
+ * 取值规则与 DSH 自己的 isLoopbackHostname 保持一致。
+ *
+ * @param hostname - WHATWG URL 的 hostname（IPv6 字面量保留方括号）。
+ * @returns 是否回环。
+ */
+export function isLoopbackHostname(hostname) {
+  if (hostname === 'localhost' || hostname === '[::1]') return true
+  const parts = hostname.split('.')
+  return parts.length === 4 && parts[0] === '127' && parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255)
+}
+
+/**
+ * 浏览器信任栅栏：判断一个请求是否可信。
+ *
+ * **为什么必须自己实现**：本插件的路由用 `webServer.register({kind:'exact'})` 直接挂在
+ * 裸 webServer 上，**绕过了** DSH 施加在 Connection 上的 `isTrustedApiRequest` 栅栏。
+ * 同一条路径在 `dsh-backlog-board` 上实测过：伪造 `Host: evil.com` 时 DSH 自己的 /api
+ * 返回 403，而插件路由返回 200 + 全量数据。那是一条真实的 **DNS rebinding** 读取路径——
+ * 恶意网页把自己的域名解析到 127.0.0.1，对浏览器而言同源、CORS 拦不住，于是能读走
+ * 账户余额、用量与告警。只查 socket 回环**挡不住**它：请求确实来自本机。
+ *
+ * 三道检查对齐 DSH 与 dsh-backlog-board：Host 必须是回环；`Sec-Fetch-Site: cross-site`
+ * 拒绝；带 Origin 时必须与 Host 同源。
+ *
+ * @param headers - 请求头（node 的 req.headers）。
+ * @returns 是否可信。
+ */
+export function isTrustedApiRequest(headers) {
+  const host = headers.host
+  if (typeof host !== 'string' || host === '') return false
+  const hostUrl = parseAuthority(host)
+  if (hostUrl === null) return false
+  if (!isLoopbackHostname(hostUrl.hostname)) return false
+  if (headers['sec-fetch-site'] === 'cross-site') return false
+  const origin = headers.origin
+  if (origin === undefined) return true
+  try {
+    return new URL(origin).host === hostUrl.host
+  } catch {
+    return false
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 插件主体
 // ---------------------------------------------------------------------------
@@ -865,10 +928,13 @@ export async function apply(ctx) {
   }
 
   // 仅允许回环地址访问（余额/用量属账户隐私）；DSH 若配置 all-interfaces，同网段也读不到。
+  // 这是第一道门，**不是唯一一道**：rebinding 的请求也来自回环，所以 route() 里还有
+  // Host / Sec-Fetch-Site / Origin 那道栅栏（isTrustedApiRequest）。
   //
   // 这里**刻意不做限流**：三个路由的请求全部来自本机回环，唯一有效的门就是回环检查本身。
   // 而所有页面共用一个 60 次/分钟的桶时，批量打开 / 重载 / 会话恢复十几页就会顶破它，
   // 表现为用量卡片莫名「暂不可用」（开发时反复刷新正是这个模式）。删掉它，突发不再误伤。
+  // 也正因为没有限流，Host 栅栏不能被省掉：它是本插件唯一一道能挡住恶意网页的门。
   function isLoopback(addr) {
     return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1'
   }
@@ -904,9 +970,12 @@ export async function apply(ctx) {
   /**
    * 注册一个本地路由（默认只读 GET）。
    *
-   * 所有路由的四道检查完全一样——405 / 回环 / `Cache-Control: no-store` / 异常走 500——
-   * 只有「正常返回什么」不同。抽出来之后每个路由只剩「取数据」那一句（原先几份复制粘贴的
-   * handler 共 120 行）。日志里保留各自的路由名，出错时还认得出是谁。
+   * 所有路由的五道检查完全一样——405 / 回环 / **Host 栅栏** / `Cache-Control: no-store` /
+   * 异常走 500——只有「正常返回什么」不同。抽出来之后每个路由只剩「取数据」那一句
+   * （原先几份复制粘贴的 handler 共 120 行）。日志里保留各自的路由名，出错时还认得出是谁。
+   *
+   * Host 栅栏放在回环之后、读请求体之前：rebinding 请求也是回环来源，而不可信的请求
+   * 不该有机会让进程分配缓冲区。
    *
    * @param name - 路由名（日志与 effect 标签用）。
    * @param path - 精确路径。
@@ -931,6 +1000,13 @@ export async function apply(ctx) {
           }
           if (!isLoopback(req.socket.remoteAddress || '')) {
             send(403, { ok: false, error: 'forbidden' })
+            return
+          }
+          // Host 栅栏：DNS rebinding 的请求同样来自本机回环，只查 socket 地址挡不住它
+          // （详见 isTrustedApiRequest 的注释。这里刻意排在读请求体之前：不可信的请求
+          //  不该有机会让进程分配缓冲区）。
+          if (!isTrustedApiRequest(req.headers ?? {})) {
+            send(403, { ok: false, error: 'forbidden', hint: 'Host 必须是回环地址' })
             return
           }
           const body = json ? await readJsonBody(req) : undefined
