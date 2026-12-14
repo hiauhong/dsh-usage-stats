@@ -154,8 +154,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       style.textContent = `
         [class*="footerActions"] { flex-wrap: wrap; }
         .dshus-wrap { display: flex; flex-direction: column; flex: 0 0 100%; min-width: 0; }
-        /* 服务状态提示：与卡片同宽（同一个 12px 内边距）→ 文字与「用量信息」对齐。
-           形态见 backlog/specs/服务状态提示.md（原型定稿的变体 A）。 */
+        /* 服务状态提示：与卡片同宽（同一个 12px 内边距）→ 文字与「用量信息」对齐。 */
         .dshus-hint {
           display: flex; align-items: center; gap: 5px; min-width: 0;
           flex: none; /* 不可压缩：告警行被压扁过一次（见下 .dshus-block 的注释） */

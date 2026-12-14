@@ -868,12 +868,7 @@ export function isLoopbackHostname(hostname) {
  *
  * **为什么必须自己实现**：本插件的路由用 `webServer.register({kind:'exact'})` 直接挂在
  * 裸 webServer 上，**绕过了** DSH 施加在 Connection 上的 `isTrustedApiRequest` 栅栏。
- * 同一条路径在 `dsh-backlog-board` 上实测过：伪造 `Host: evil.com` 时 DSH 自己的 /api
- * 返回 403，而插件路由返回 200 + 全量数据。那是一条真实的 **DNS rebinding** 读取路径——
- * 恶意网页把自己的域名解析到 127.0.0.1，对浏览器而言同源、CORS 拦不住，于是能读走
- * 账户余额、用量与告警。只查 socket 回环**挡不住**它：请求确实来自本机。
- *
- * 三道检查对齐 DSH 与 dsh-backlog-board：Host 必须是回环；`Sec-Fetch-Site: cross-site`
+ * 只判断来源地址为本机无法防止 DNS 重绑定。Host 必须是回环地址，跨站请求一律
  * 拒绝；带 Origin 时必须与 Host 同源。
  *
  * @param headers - 请求头（node 的 req.headers）。
