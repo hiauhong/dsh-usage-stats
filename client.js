@@ -18,6 +18,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     const UPDATE_BADGE_CLASS = 'dshus-upd-badge'
     const ALERTS_ROUTE = '/api/usage-stats/alerts'
     const DISPLAY_ROUTE = '/api/usage-stats/display'
+    const HOLIDAYS_ROUTE = '/api/usage-stats/holidays'
     // 设置页把单位改了 → 侧边栏立刻换，不等下一轮 60s 刷新
     const DISPLAY_CHANGED_EVENT = 'dshus:display-changed'
     // 两个单位各自的写法（hint 里用同一个数举例：2640万 = 26.4M）
@@ -83,11 +84,12 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     //      https://api-docs.deepseek.com/zh-cn/quick_start/pricing
     //   2) 2026-09-19《DeepSeek API 峰谷时间说明》：**调休上班的周末**、中国法定节假日
     //      全天均按空闲时段计费 —— 即「调休补班」不会把周末变成高峰。
-    // 节假日取《国务院办公厅关于 2026 年部分节假日安排的通知》的「放假」区间（含调休
-    // 拼出的连休，如国庆 10/1-7；区间内的 10/5-7 是调休工作日，按官方口径仍算节假日全天）。
-    //   https://www.gov.cn/zhengce/zhengceku/202511/content_7047091.htm
+    // 节假日取国务院办公厅年度安排的「放假」区间（含调休拼出的连休；区间内的调休
+    // 工作日按官方口径仍算节假日全天）。
+    //   2027：https://www.gov.cn/zhengce/zhengceku/202611/content_7085102.htm
+    //   2026：https://www.gov.cn/zhengce/zhengceku/202511/content_7047091.htm
     // 本标签只做展示，不参与 token 或费用计算（金额一律取官方数据）。
-    const CN_HOLIDAY_YEAR = 2026 // 每年 11 月前后国务院发布下一年安排，届时补一段
+    const CN_HOLIDAY_YEAR = 2027 // 每年 11 月前后国务院发布下一年安排，届时补一段
     const CN_HOLIDAYS = [
       ['2026-01-01', '2026-01-03', '元旦'],
       ['2026-02-15', '2026-02-23', '春节'],
@@ -96,11 +98,40 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       ['2026-06-19', '2026-06-21', '端午'],
       ['2026-09-25', '2026-09-27', '中秋'],
       ['2026-10-01', '2026-10-07', '国庆'],
+      ['2027-01-01', '2027-01-03', '元旦'],
+      ['2027-02-05', '2027-02-13', '春节'],
+      ['2027-04-03', '2027-04-05', '清明'],
+      ['2027-05-01', '2027-05-05', '劳动节'],
+      ['2027-06-09', '2027-06-09', '端午'],
+      ['2027-09-15', '2027-09-15', '中秋'],
+      ['2027-10-01', '2027-10-07', '国庆'],
     ]
     const PEAK_HOUR_RANGES = [[9, 12], [14, 18]]
 
-    function cnHolidayName(ymd) {
-      for (const [start, end, name] of CN_HOLIDAYS) {
+    // Host 的 /holidays 拿到的当年+次年表（holiday-cn）：行优先于内置表，取不到就只用内置表。
+    function holidayTable(dynamic) {
+      const rows = []
+      if (dynamic && Array.isArray(dynamic.ranges)) {
+        for (const rule of dynamic.ranges) {
+          if (rule && typeof rule.start === 'string' && typeof rule.end === 'string' && typeof rule.name === 'string') {
+            rows.push([rule.start, rule.end, rule.name])
+          }
+        }
+      }
+      rows.push(...CN_HOLIDAYS)
+      return rows
+    }
+
+    function holidayYear(dynamic) {
+      let max = CN_HOLIDAY_YEAR
+      if (dynamic && Array.isArray(dynamic.years)) {
+        for (const year of dynamic.years) if (Number.isInteger(year) && year > max) max = year
+      }
+      return max
+    }
+
+    function cnHolidayName(ymd, dynamic) {
+      for (const [start, end, name] of holidayTable(dynamic)) {
         if (ymd >= start && ymd <= end) return name
       }
       return null
@@ -118,15 +149,16 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     }
 
     // 当前计费时段：{ label: '高峰' | '空闲', hint }。hint 只进 tooltip，不占版面。
-    function pricingTier(nowMs) {
+    function pricingTier(nowMs, dynamic) {
       const { year, hour, weekday, ymd } = beijingTime(nowMs)
+      const lastYear = holidayYear(dynamic)
       // 跨年后国务院还没发新安排时的兜底：照工作日时段的规则走，但把话说出来
-      const stale = year > CN_HOLIDAY_YEAR
-        ? `（节假日数据截至 ${CN_HOLIDAY_YEAR} 年，${year} 年安排发布后需更新）`
+      const stale = year > lastYear
+        ? `（节假日数据截至 ${lastYear} 年，${year} 年安排发布后需更新）`
         : ''
       // 先认节假日再认周末：假期与周末重叠时（如 2026-10-03 周六在国庆里），
       // 说「国庆假期」比说「周末」更贴事实
-      const holiday = cnHolidayName(ymd)
+      const holiday = cnHolidayName(ymd, dynamic)
       if (holiday !== null) {
         return { label: '空闲', hint: `${holiday}假期全天按空闲时段计费${stale}` }
       }
@@ -368,6 +400,19 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           return () => { alive = false; window.removeEventListener(DISPLAY_CHANGED_EVENT, load) }
         }, [])
 
+        // 节假日年表：Host 自动拉当年 + 次年（holiday-cn）。读不到就继续用内置表，不打扰。
+        const [holidayData, setHolidayData] = React.useState(null)
+        React.useEffect(() => {
+          let alive = true
+          fetch(HOLIDAYS_ROUTE, { headers: { Accept: 'application/json' } })
+            .then((response) => (response.ok ? response.json() : null))
+            .then((payload) => {
+              if (alive && payload && payload.ok === true && Array.isArray(payload.ranges)) setHolidayData(payload)
+            })
+            .catch(() => { /* 读不到就继续用内置表 */ })
+          return () => { alive = false }
+        }, [])
+
         // severity 只认 error，其余（含字段缺失）一律按 warn 渲染，避免出现没样式的条
         const alertSeverity = alert === null ? null : (alert.severity === 'error' ? 'error' : 'warn')
         const alertIcon = alert === null ? '' : (alertSeverity === 'error' ? '⛔' : '⚠')
@@ -398,7 +443,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         const withHint = (children) => React.createElement('div', { className: 'dshus-wrap' }, hint, children)
 
         // 峰谷标签：每次渲染取当前时刻（卡片每 60s 刷新一次，跨时段最迟 1 分钟翻牌）
-        const tier = data !== null ? pricingTier() : null
+        const tier = data !== null ? pricingTier(undefined, holidayData) : null
 
         const head = React.createElement('div', { className: 'dshus-headrow' },
           React.createElement('a', {

@@ -81,7 +81,8 @@ dsh plugin --profile web add ./dsh-usage-stats   # 也可以从 GitHub 装：git
   浏览器里的 userToken。插件不监听本地请求、不统计会话、不自己维护价格表。
 - **看到的是账号全量**：包含你在其他客户端、其他项目里的用量；不是只有这个窗口、这个项目。
 - **没有明细和趋势**：读不到按项目 / 按会话 / 按天的拆分，也没有历史曲线。要看细账，点卡片标题去官方页面。
-- **要能联网**：用量走 platform.deepseek.com，故障提示走 status.deepseek.com，新版检测走 npm（仅 web 版）。
+- **要能联网**：用量走 platform.deepseek.com，故障提示走 status.deepseek.com，新版检测走 npm（仅 web 版），
+  峰谷的节假日表走 GitHub 上的 [holiday-cn](https://github.com/NateScarlet/holiday-cn)（取不到就用插件内置表）。
 - **token 会过期**：平台明确拒绝它时，卡片会提示重新配置。但网络抖动、限流、超时只显示「暂不可用」，
   **不代表 token 失效**，平台恢复后下一次自动回来。
 - **故障提示不是全量播报**：只有「未恢复 + 12 小时内 + 涉及 API」的故障才会提示，其它异常不打扰你；
@@ -91,7 +92,8 @@ dsh plugin --profile web add ./dsh-usage-stats   # 也可以从 GitHub 装：git
   npm 上 `latest` 与 `next` 的较高者 —— rc 常常只挂在 `next` 上，只看 `latest` 会漏报。桌面版不检测
   也不亮徽章（应用自己带「检查更新」），判据是桌面壳注入的 `dshDesktopBoot` 全局。
 - **峰谷标签只是展示**：按官方峰谷口径（工作日 9:00–12:00、14:00–18:00 为高峰；周末与法定节假日
-  全天为空闲），不参与任何金额计算；节假日数据截至 2026 年，官方每年发布新安排后需更新。
+  全天为空闲），不参与任何金额计算。节假日不用等插件发版：Host 每天自动拉 [holiday-cn](https://github.com/NateScarlet/holiday-cn)
+  （每日从国务院公告生成）的当年 + 次年数据；拉不到时回退到内置表（截至 2027 年）。
 - **今日与本月更新时间不同**：今日按小时桶、本月按日桶，两者可能有不同的延迟。
 - **web 版与桌面版都能装**：同一个包在两种 profile 里都能用；只有「有新版」徽章按上面说的
   在桌面版隐藏。
@@ -101,8 +103,11 @@ dsh plugin --profile web add ./dsh-usage-stats   # 也可以从 GitHub 装：git
 
 技术细节收在这一节：
 
-- 形态：Host 侧注册 `/api/usage-stats/{query,update,status,alerts,display}` 五个同源路由，客户端只用 React
+- 形态：Host 侧注册 `/api/usage-stats/{query,update,status,alerts,display,holidays}` 六个同源路由，客户端只用 React
   渲染侧边栏插槽与设置页插槽，不直连官方接口（status.deepseek.com 没有 CORS 头，RSS 是唯一的机器接口）。
+- 节假日年表：`/holidays` 拉 holiday-cn 的 `{year}.json`（当年 + 次年，24 小时缓存、失败不缓存）。
+  只认 `isOffDay: true` 的日期（调休上班日忽略），同名连续日合成区间，并校验 `papers` 里有 gov.cn
+  的国办原文链接；结构不对就当没拿到。客户端把它排在 `CN_HOLIDAYS` 前面，取不到才用内置表。
 - 告警组件：官方可订阅组件（`COMPONENT_RULES`）映射到稳定键（`pro`/`flash`/`search`/`fetch`/`chat`/`upload`
   + 兜底 `other`），键不含版本号。`status` 路由按 `alerts` 设置过滤，静音项进缓存键（改设置 = 换一份快照）；
   `alerts` 路由 `GET` 给组件清单（标签取自官方组件名，省掉第二次抓 feed）、`POST` 整份覆盖静音项
@@ -120,8 +125,8 @@ dsh plugin --profile web add ./dsh-usage-stats   # 也可以从 GitHub 装：git
   设置触发行，插件没有可注册的 slot，所以按行注入节点（`[class*="triggerRow"]`），并用
   MutationObserver 处理行晚渲染 / React 重建。收起成图标栏时那一行只有 36px（< 120px 判据），
   徽章先撤掉，展开后补回来。
-- 测试：`Scripts/` 下有 DOM 各状态回归 20 例、token 单位格式化 19 例、峰谷 29 例、状态恢复滞后、
-  告警组件与设置读写、路由集成 24 例，以及主题对比度与告警布局的真机校验脚本（跑法见脚本头部注释）。
+- 测试：`Scripts/` 下有 DOM 各状态回归 21 例、token 单位格式化 19 例、峰谷 43 例、状态恢复滞后、
+  告警组件与设置读写、路由集成 35 例，以及主题对比度与告警布局的真机校验脚本（跑法见脚本头部注释）。
 
 ## 卸载
 

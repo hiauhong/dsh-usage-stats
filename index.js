@@ -31,6 +31,7 @@ const UPDATE_ROUTE = '/api/usage-stats/update'
 const STATUS_ROUTE = '/api/usage-stats/status'
 const ALERTS_ROUTE = '/api/usage-stats/alerts'
 const DISPLAY_ROUTE = '/api/usage-stats/display'
+const HOLIDAYS_ROUTE = '/api/usage-stats/holidays'
 // 插件自己的设置（告警静音的组件 + token 单位），与 TOKEN_FILE 分开存：token 是密钥、用户会手改，
 // 而设置由设置页写入 —— 混在一个文件里，写设置时失手就会把 token 抹掉。
 const SETTINGS_FILE = join(homedir(), '.dsh', 'dsh-usage-stats.settings.json')
@@ -67,6 +68,12 @@ const NPM_DIST_URL = 'https://registry.npmjs.org/@deepseek-ai/dsh'
 // 只作徽章的跳转链接用 —— 版本检测本身只看 npm 的 dist-tags，不再请求 GitHub API。
 const RELEASES_URL = 'https://github.com/deepseek-ai/deepseek-harness/releases'
 const UPDATE_CHECK_TTL_MS = 3600 * 1000 // 1 小时 —— 版本变更极低频，避免频繁打 npm
+
+// 节假日（峰谷标签用）：国务院每年 11 月前后发年度安排，官方没有机器接口。
+// holiday-cn 每日从国务院公告生成按年 JSON（papers 里带国办原文链接）；这里只读它。
+// 每天刷新一次足够：新一年的通知发布后最迟一天就能拿到，不用等插件发新版。
+const HOLIDAY_SOURCE_BASE = 'https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/'
+const HOLIDAY_CHECK_TTL_MS = 24 * 60 * 60 * 1000
 
 // ---------------------------------------------------------------------------
 // 通用：TTL 缓存（三处快照共用一份实现）
@@ -574,6 +581,81 @@ function parseStatusFeedItems(xml) {
 function parseStatusFeed(xml) {
   return parseStatusFeedItems(xml)[0] ?? null
 }
+
+// ---------------------------------------------------------------------------
+// 节假日（峰谷标签的年度表，自动更新）
+// ---------------------------------------------------------------------------
+
+function isYmd(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value))) return false
+  const at = Date.parse(`${value}T00:00:00Z`)
+  return Number.isFinite(at) && new Date(at).toISOString().slice(0, 10) === value
+}
+
+/**
+ * holiday-cn 的年度 JSON → 插件用的假期区间（`[start, end, name]`）。
+ * 只取 `isOffDay: true`：调休上班日不用，插件按周末本来就当空闲。
+ * 同名的连续休息日合成一个区间（春节 2/5–13）。数据不合法就抛错，让调用方回退内置表。
+ */
+function holidayRangesFromYear(payload, year) {
+  if (payload === null || typeof payload !== 'object' || payload.year !== year || !Array.isArray(payload.days)) {
+    throw new Error('holiday data: bad payload')
+  }
+  // 只信能从国办原文核对的来源；papers 是 holiday-cn 标注的国务院文件链接。
+  if (!Array.isArray(payload.papers) || !payload.papers.some((url) => /^https:\/\/(?:www\.)?gov\.cn\//.test(String(url)))) {
+    throw new Error('holiday data: no gov.cn paper')
+  }
+  for (const day of payload.days) {
+    if (day === null || typeof day !== 'object' || typeof day.name !== 'string' || day.name === ''
+      || typeof day.isOffDay !== 'boolean' || !isYmd(day.date)) {
+      throw new Error('holiday data: bad day')
+    }
+  }
+  const offDays = payload.days.filter((day) => day.isOffDay).slice().sort((a, b) => a.date.localeCompare(b.date))
+  const ranges = []
+  for (const day of offDays) {
+    const last = ranges[ranges.length - 1]
+    if (last !== undefined && last.name === day.name && nextYmd(last.end) === day.date) {
+      last.end = day.date
+    } else {
+      ranges.push({ start: day.date, end: day.date, name: day.name })
+    }
+  }
+  return ranges
+}
+
+function nextYmd(ymd) {
+  const at = new Date(`${ymd}T00:00:00Z`).getTime() + 86400000
+  return new Date(at).toISOString().slice(0, 10)
+}
+
+/**
+ * 拿当年 + 次年的节假日。次年的通知每年 11 月前后才发，没发时 404 是正常情况（跳过）。
+ * 全部拿不到才抛错 → Host 路由回 `{ ok: false }`，客户端接着用内置表。
+ */
+async function fetchHolidaySnapshot() {
+  const shifted = new Date(Date.now() + BEIJING_OFFSET_MS)
+  const year = shifted.getUTCFullYear()
+  const ranges = []
+  const years = []
+  for (const y of [year, year + 1]) {
+    const response = await fetch(`${HOLIDAY_SOURCE_BASE}${y}.json`, {
+      headers: { Accept: 'application/json', 'User-Agent': UA },
+      signal: AbortSignal.timeout(15000),
+    })
+    if (response.status === 404) continue // 下一年还没发布
+    if (!response.ok) throw new Error(`holiday data ${y}: HTTP ${response.status}`)
+    ranges.push(...holidayRangesFromYear(await response.json(), y))
+    years.push(y)
+  }
+  if (years.length === 0) throw new Error('holiday data unavailable')
+  return { ok: true, years, ranges }
+}
+
+const holidaySnapshot = cached(fetchHolidaySnapshot, {
+  ttl: HOLIDAY_CHECK_TTL_MS,
+  onError: () => ({ ok: false, years: [], ranges: [] }),
+})
 
 // ---------------------------------------------------------------------------
 // 告警组件（对齐官方「订阅更新 → 订阅特定组件」）
@@ -1089,6 +1171,10 @@ export async function apply(ctx) {
       }
       return { ok: true, ...writeDisplaySettings(body.tokenUnit ?? DEFAULT_TOKEN_UNIT) }
     }, { methods: ['GET', 'POST'], json: true })
+
+    // 峰谷标签的节假日年表：Host 拉 holiday-cn 的当年 + 次年数据（24 小时缓存，失败不缓存）。
+    // 拉不到返回 { ok:false }，客户端继续用内置的年份表。纯只读，不碰用户配置。
+    route('holidays', HOLIDAYS_ROUTE, () => holidaySnapshot())
   }
 }
 
@@ -1098,6 +1184,8 @@ export const __test = {
   createTokenResolver,
   parseStatusFeed,
   parseStatusFeedItems,
+  holidayRangesFromYear,
+  fetchHolidaySnapshot,
   evaluateStatusItem,
   evaluateStatusItems,
   componentKeys,
